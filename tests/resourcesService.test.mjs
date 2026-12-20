@@ -15,9 +15,10 @@ const bundled = await build({
       build.onResolve({ filter: /supabaseClient$/ }, () => ({ path: 'fixture', namespace: 'fixture' }));
       build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `
         export const supabase = { from() { return {
-          select() { return this; }, order() { return this; },
+          select(columns) { globalThis.resourceColumns = columns; return this; }, order() { return this; },
           async range(start, end) {
             globalThis.resourcePageRequests.push([start, end]);
+            if (globalThis.failResourcePage === start) return { data: null, error: new Error('fixture offline') };
             return { data: globalThis.resourceFixture.slice(start, end + 1), error: null };
           }
         }; } };
@@ -25,7 +26,7 @@ const bundled = await build({
     },
   }],
 });
-const { resourcesService } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
+const { resourcesService, ResourcesService } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
 const row = (path, id) => ({ id: String(id), file_path: path, file_name: path.split('/').at(-1), public_url: 'https://drive.google.com/file/d/fixture/view', created_at: '2026-10-06' });
 const cases = [
   ['IKS&UHV/pyqs/uhv end 2026.pdf', 'IKS/UHV', 'pyqs'],
@@ -85,3 +86,40 @@ try {
   console.log = originalLog;
 }
 console.log(`Passed pagination, ${cases.length} mapping cases, curriculum compatibility, search and placeholder checks.`);
+
+const cachedService = new ResourcesService();
+const account = 'student-a';
+const filters = { subjects: ['IKS/UHV'], types: ['pyqs'] };
+const realNow = Date.now;
+let now = realNow();
+Date.now = () => now;
+globalThis.resourcePageRequests = [];
+console.log = () => {};
+try {
+  const [all, search] = await Promise.all([
+    cachedService.getFilteredFiles(filters, account),
+    cachedService.getFilteredFiles({ ...filters, searchQuery: 'paper' }, account),
+  ]);
+  assert.equal(all.length, 2);
+  assert.equal(search.length, 1);
+  assert.deepEqual(globalThis.resourcePageRequests, [[0, 999], [1000, 1999]]);
+  assert.equal(globalThis.resourceColumns, 'id, file_name, file_path, public_url, created_at');
+  await cachedService.getFilteredFiles({ ...filters, searchQuery: 'uhv' }, account);
+  assert.equal(globalThis.resourcePageRequests.length, 2, 'warm filter changes read no API pages');
+
+  now += 5 * 60 * 1000;
+  await cachedService.getAllResources(account);
+  assert.equal(globalThis.resourcePageRequests.length, 4, 'expired cache refreshes');
+
+  globalThis.failResourcePage = 1000;
+  await assert.rejects(cachedService.getAllResources('student-b'), /fixture offline/);
+  delete globalThis.failResourcePage;
+  await cachedService.getAllResources('student-b');
+  assert.equal(globalThis.resourcePageRequests.length, 8, 'account change refetches and a failed page is retried');
+  await cachedService.getAllResources(account);
+  assert.equal(globalThis.resourcePageRequests.length, 10, 'old account entry was replaced');
+} finally {
+  Date.now = realNow;
+  console.log = originalLog;
+}
+console.log('Passed catalog deduplication, expiry, account separation, and failed-page retries.');

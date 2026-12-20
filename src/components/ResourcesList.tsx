@@ -3,6 +3,7 @@ import { GlassCard } from './GlassCard';
 import { Book, FileText, Download, Eye, Loader2, AlertCircle } from 'lucide-react';
 import { resourcesService, ProcessedResource } from '../services/resourcesService';
 import { PDFViewerModal } from './PDFViewerModal';
+import { useAuth } from '../context/AuthContext';
 
 interface ResourcesListProps {
   selectedBranch: string;
@@ -25,36 +26,38 @@ export function ResourcesList({
   const [selectedResource, setSelectedResource] = useState<ProcessedResource | null>(null);
   const [isPDFViewerOpen, setIsPDFViewerOpen] = useState(false);
 
-  // Load resources when filters change
+  const { user } = useAuth();
+  const accountId = user?.id;
+  const [retryCount, setRetryCount] = useState(0);
+
   useEffect(() => {
-    loadResources();
-  }, [selectedSubjects, selectedTypes, searchQuery]);
+    let cancelled = false;
+    setError(null);
 
-  const loadResources = async () => {
-    try {
-      setLoading(true);
-      setError(null);
-      
-      // Don't fetch if no subjects or types selected
-      if (selectedSubjects.length === 0 || selectedTypes.length === 0) {
-        setResources([]);
-        return;
-      }
-
-      const fetchedResources = await resourcesService.getFilteredFiles({
-        subjects: selectedSubjects,
-        types: selectedTypes,
-        searchQuery
-      });
-
-      setResources(fetchedResources);
-
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load resources');
-    } finally {
+    if (!accountId || selectedSubjects.length === 0 || selectedTypes.length === 0) {
+      setResources([]);
       setLoading(false);
+      return;
     }
-  };
+
+    setLoading(true);
+    resourcesService.getFilteredFiles({
+      subjects: selectedSubjects,
+      types: selectedTypes,
+      searchQuery,
+    }, accountId).then(fetchedResources => {
+      if (!cancelled) setResources(fetchedResources);
+    }).catch(() => {
+      if (!cancelled) {
+        setResources([]);
+        setError('Could not load resources. Please try again.');
+      }
+    }).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+
+    return () => { cancelled = true; };
+  }, [accountId, selectedSubjects, selectedTypes, searchQuery, retryCount]);
 
   const getTypeIcon = (type: string) => {
     switch (type.toLowerCase()) {
@@ -161,7 +164,7 @@ export function ResourcesList({
             {error}
           </p>
           <button
-            onClick={loadResources}
+            onClick={() => setRetryCount(count => count + 1)}
             className="px-4 py-2 rounded-lg transition-colors duration-200"
             style={{
               backgroundColor: 'rgba(0, 229, 255, 0.2)',
