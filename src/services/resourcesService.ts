@@ -397,54 +397,86 @@ const storageToSubjectMap: { [key: string]: string } = {
   'bai_350': 'Internship (BAI 350)'
 };
 
-class ResourcesService {
+const RESOURCE_CATALOG_TTL_MS = 5 * 60 * 1000;
+
+type ResourceCatalogCache = {
+  accountId: string;
+  expiresAt: number;
+  rows?: ResourceFromDB[];
+  pending?: Promise<ResourceFromDB[]>;
+};
+
+export class ResourcesService {
+  private catalog?: ResourceCatalogCache;
+
   /**
    * Get all resources from the database
    */
-  async getAllResources(): Promise<ResourceFromDB[]> {
-    try {
-      // The Data API caps each response. Fetch every page so subjects aren't
-      // marked unavailable merely because their files fall past the first page.
-      const pageSize = 1000;
-      const allResources: ResourceFromDB[] = [];
-      for (let offset = 0; ; offset += pageSize) {
-        const { data, error } = await supabase
-          .from('resources')
-          .select('*')
-          .order('file_name', { ascending: true })
-          .order('id', { ascending: true })
-          .range(offset, offset + pageSize - 1);
+  async getAllResources(accountId?: string): Promise<ResourceFromDB[]> {
+    // Unscoped callers never use a signed-in account's cached catalog.
+    if (!accountId) return this.fetchCatalog();
 
-        if (error) throw error;
-        allResources.push(...(data || []));
-        if (!data || data.length < pageSize) break;
+    const entry = this.catalog;
+    if (entry?.accountId === accountId) {
+      if (entry.pending) return entry.pending;
+      if (entry.rows && Date.now() < entry.expiresAt) return entry.rows;
+    }
+
+    const next: ResourceCatalogCache = { accountId, expiresAt: 0 };
+    this.catalog = next;
+    next.pending = this.fetchCatalog().then(rows => {
+      next.rows = rows;
+      next.expiresAt = Date.now() + RESOURCE_CATALOG_TTL_MS;
+      return rows;
+    }).catch(error => {
+      // Never cache a failed or partial load, or clear a newer account's entry.
+      if (this.catalog === next) this.catalog = undefined;
+      throw error;
+    }).finally(() => {
+      next.pending = undefined;
+    });
+    return next.pending;
+  }
+
+  private async fetchCatalog(): Promise<ResourceFromDB[]> {
+    // The Data API caps each response. Fetch every page so subjects aren't
+    // marked unavailable merely because their files fall past the first page.
+    const pageSize = 1000;
+    const allResources: ResourceFromDB[] = [];
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase
+        .from('resources')
+        .select('id, file_name, file_path, public_url, created_at')
+        .order('file_name', { ascending: true })
+        .order('id', { ascending: true })
+        .range(offset, offset + pageSize - 1);
+
+      if (error) throw error;
+      allResources.push(...(data || []));
+      if (!data || data.length < pageSize) break;
+    }
+
+    // Filter out placeholder files and other unwanted files
+    const filteredData = allResources.filter(resource => {
+      const fileName = resource.file_name?.toLowerCase() || '';
+
+      // Skip placeholder files
+      if (fileName.includes('emptyfolderplaceholder')) {
+        return false;
       }
 
-      // Filter out placeholder files and other unwanted files
-      const filteredData = allResources.filter(resource => {
-        const fileName = resource.file_name?.toLowerCase() || '';
-        
-        // Skip placeholder files
-        if (fileName.includes('emptyfolderplaceholder')) {
-          return false;
-        }
-        
-        // Skip other common placeholder/system files
-        if (fileName.includes('placeholder') || 
-            fileName.includes('.ds_store') || 
-            fileName.includes('thumbs.db') ||
-            fileName.includes('desktop.ini')) {
-          return false;
-        }
-        
-        return true;
-      });
+      // Skip other common placeholder/system files
+      if (fileName.includes('placeholder') ||
+          fileName.includes('.ds_store') ||
+          fileName.includes('thumbs.db') ||
+          fileName.includes('desktop.ini')) {
+        return false;
+      }
 
-      return filteredData;
-    } catch (error) {
-      console.error('Error fetching resources:', error);
-      return [];
-    }
+      return true;
+    });
+
+    return filteredData;
   }
 
   /**
@@ -547,7 +579,7 @@ class ResourcesService {
     subjects?: string[];
     types?: string[];
     searchQuery?: string;
-  }): Promise<ProcessedResource[]> {
+  }, accountId?: string): Promise<ProcessedResource[]> {
     try {
       const { subjects = [], types = [], searchQuery = '' } = filters;
 
@@ -560,7 +592,7 @@ class ResourcesService {
       }
 
       // Get all resources from database
-      const rawResources = await this.getAllResources();
+      const rawResources = await this.getAllResources(accountId);
       console.log(`📚 Found ${rawResources.length} total resources in database`);
       
       // Process them into the format expected by frontend
@@ -620,7 +652,7 @@ class ResourcesService {
 
     } catch (error) {
       console.error('Error getting filtered resources:', error);
-      return [];
+      throw error;
     }
   }
 
@@ -631,8 +663,8 @@ class ResourcesService {
     subjects?: string[];
     types?: string[];
     searchQuery?: string;
-  }): Promise<ProcessedResource[]> {
-    return this.getFilteredResources(filters);
+  }, accountId?: string): Promise<ProcessedResource[]> {
+    return this.getFilteredResources(filters, accountId);
   }
 }
 
